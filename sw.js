@@ -1,5 +1,5 @@
 // Offline cache: the whole app, OCR engine and fair data are stored on the phone.
-const VERSION = 'fairhunter-pub-v0.4.0';
+const VERSION = 'fairhunter-pub-v0.4.1';
 const FILES = [
  "./",
  "app.css",
