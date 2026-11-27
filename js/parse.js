@@ -135,41 +135,160 @@ export function companyFromDomain(email) {
   return cap(d.replace(/[-_]/g, ' '));
 }
 
-// OCR: Tesseract result lines (text + bbox) -> contact fields
-export function contactFromCard(lines, companies = []) {
-  const L = lines.map(l => ({ text: clean(l.text), h: l.bbox ? l.bbox.y1 - l.bbox.y0 : 0 })).filter(l => l.text.length > 1);
-  const full = L.map(l => l.text).join('\n');
-  const email = ((full.match(EMAIL_RE) || [])[0] || '').replace(/[,;]$/, '');
-  const website = ((full.match(URL_RE) || [])[0] || '');
-  let phone = '';
-  const phoneLine = L.find(l => /(mob|mobil|mobile|handy|m[oó]vil|cell)/i.test(l.text) && PHONE_RE.test(l.text))
-    || L.find(l => /(tel|phone|fon|t\s?[:.]|\+)/i.test(l.text) && PHONE_RE.test(l.text))
-    || L.find(l => PHONE_RE.test(l.text) && !EMAIL_RE.test(l.text));
-  if (phoneLine) phone = formatPhone(phoneLine.text.match(PHONE_RE)[1]);
+// ---------- OCR: Tesseract result lines (text + bbox) -> contact fields ----------
+// No fixed layout: every line is cleaned and scored for each field, and the fields
+// cross-check each other (email <-> name, email/web domain <-> company). Runs offline.
 
+const fold = s => (s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase()
+  .replace(/ä/g, 'a').replace(/ö/g, 'o').replace(/ü/g, 'u').replace(/ß/g, 'ss');
+const letters = s => fold(s).replace(/[^a-z0-9]/g, '');
+const LABEL_RE = /^(?:t|tel|t[eé]l|tlf|telf|tfno|tel[eé]fono|phone|ph|fon|telefon|m|mob|mobil|mobile|m[oó]vil|handy|cell|d|direct|e|email|e-mail|mail|correo|w|web|website|f|fax)\s*[:.]?\s+/i;
+const PHONE_LABEL = /^(?:t|tel|t[eé]l|tlf|telf|tfno|tel[eé]fono|phone|ph|fon|telefon|m|mob|mobil|mobile|m[oó]vil|handy|cell|d|direct)\b/i;
+const MOBILE_LABEL = /^(?:m|mob|mobil|mobile|m[oó]vil|handy|cell)\b/i;
+const CARD_COMPANY_WORDS = /\b(solutions?|services?|consulting|systems?|technolog(y|ies)|software|labs?|partners|holding|international|distribuci[oó]n|alimentaci[oó]n|bebidas|getr[aä]nke|lebensmittel|handel|vertrieb)\b/i;
+
+// Strip OCR debris at both ends of a line ("| Rafael Fernández 3" -> "Rafael Fernández").
+function ocrClean(s) {
+  const w = clean(String(s || '').replace(/[|«»_~`^"“”\[\]{}<>]+/g, ' ')).split(' ').filter(Boolean);
+  const junk = x => !/[A-Za-zÀ-ÿ0-9@]/.test(x) || /^[=\-–—•·:;,.'*+]+$/.test(x);
+  while (w.length && junk(w[0])) w.shift();
+  while (w.length && junk(w[w.length - 1])) w.pop();
+  // lone digit or lone lowercase letter stuck to the end of a word-only line
+  if (w.length > 2 && /^[0-9a-z]$/.test(w[w.length - 1]) && !/\d/.test(w.slice(0, -1).join(''))) w.pop();
+  return w.join(' ');
+}
+
+function findWebsite(L) {
+  for (const l of L) {
+    const s = l.text.toLowerCase().replace(/\s*\.\s*/g, '.').replace(/\bw{2,}\s+(?=[a-z0-9-]+\.[a-z]{2,})/, 'www.');
+    const m = s.match(/(?:https?:\/\/)?[a-z]*w{2,}\.([a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,})/) ||
+      (/^(?:w|web|website)\s*[:.]?\s+/i.test(l.text) && s.match(/([a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,})/));
+    if (m && !s.includes('@')) return 'www.' + m[1];
+  }
+  return '';
+}
+
+function findEmail(L, webDomain) {
+  for (const l of L) { const m = l.text.match(EMAIL_RE); if (m) return m[0].replace(/[,;.]$/, '').toLowerCase(); }
+  for (const l of L) {
+    let s = l.text.replace(LABEL_RE, '').replace(/\s*\.\s*/g, '.').replace(/\s*@\s*/g, '@')
+      .replace(/\s*\((?:at|a)\)\s*|\s+(?:at|arroba)\s+/gi, '@');
+    let m = s.match(EMAIL_RE); if (m) return m[0].replace(/[,;.]$/, '').toLowerCase();
+    // "@" lost as a space: "lucia.martin bebidasdelnorte.es"
+    const two = s.match(/^([a-z0-9._%+-]{2,})\s+((?:[a-z0-9-]+\.)+[a-z]{2,})$/i);
+    if (two && !/^w{2,}/i.test(two[2]) && (!webDomain || two[2].toLowerCase() === webDomain || /^e(mail|-mail)?\b|^correo|^mail/i.test(l.text) || /[._]/.test(two[1]))) return (two[1] + '@' + two[2]).toLowerCase();
+    // "@" misread (Q, O, 0, ©, &, a): repair it in front of the card's own web domain, or in front of any domain
+    for (const tok of s.split(/\s+/)) {
+      if (tok.includes('@') || !/\.[a-z]{2,}$/i.test(tok)) continue;
+      if (webDomain) {
+        const i = tok.toLowerCase().lastIndexOf(webDomain);
+        if (i > 1) { const cand = tok.slice(0, i - 1) + '@' + tok.slice(i); if (EMAIL_RE.test(cand)) return cand.toLowerCase(); }
+      }
+      const r = tok.replace(/^([a-z0-9._%+-]{2,}?)[Q©®&@](?=[a-z0-9-]+\.[a-z]{2,})/, '$1@');
+      if (r !== tok && EMAIL_RE.test(r)) return r.toLowerCase();
+    }
+  }
+  return '';
+}
+
+function digitsFix(s) {
+  // inside a phone, O/o -> 0, l/I -> 1 (common OCR swaps)
+  return s.replace(/(?<=[\d\s()+./-])[Oo](?=[\d\s()./-]|$)|^[Oo](?=\d)/g, '0').replace(/(?<=\d)[lI](?=\d)/g, '1');
+}
+
+function findPhones(L) {
+  const out = [];
+  for (const l of L) {
+    if (EMAIL_RE.test(l.text) || /@/.test(l.text)) continue;
+    const labelled = PHONE_LABEL.test(l.text);
+    const s = digitsFix(l.text.replace(LABEL_RE, ''));
+    const m = s.match(PHONE_RE);
+    if (!m) continue;
+    const p = formatPhone(m[1]);
+    const n = p.replace(/\D/g, '').length;
+    if (n < 7 || n > 15) continue;
+    if (/^\d{5}$/.test(p) || (/\b(str|straße|strasse|calle|avda|avenida|road|street|plz|cp)\b/i.test(l.text) && !labelled)) continue;
+    out.push({ p, mobile: MOBILE_LABEL.test(l.text) || /^(\+?34)?[67]\d{8}$|^(\+?49)?1[5-7]\d{8,9}$/.test(p.replace(/^\+/, '')), labelled, fax: /^(f|fax)\b/i.test(l.text) });
+  }
+  const ok = out.filter(x => !x.fax);
+  return (ok.find(x => x.mobile) || ok.find(x => x.labelled) || ok[0] || {}).p || '';
+}
+
+// Words of a line that spell the email/web domain ("UVE Solutions" <-> uvesolutions.com).
+function domainSpan(text, core) {
+  if (!core || core.length < 3) return '';
+  const w = text.split(' ');
+  for (let i = 0; i < w.length; i++) {
+    let acc = '';
+    for (let j = i; j < Math.min(w.length, i + 5); j++) {
+      acc += letters(w[j]);
+      if (acc === core) return w.slice(i, j + 1).join(' ');
+      if (!core.startsWith(acc)) break;
+    }
+  }
+  return '';
+}
+
+// Runs of 2 to 4 name-shaped words inside a line (handles "Dr. Anna-Lena von Berg", "RAFAEL FERNÁNDEZ").
+function nameRuns(text) {
+  const W = "(?=\\S{2})[A-ZÀ-Ý][a-zà-ÿäöüß]*(?:['’-][A-ZÀ-Ýa-zà-ÿ][a-zà-ÿäöüß]+)*|[A-ZÀ-ÝÄÖÜ'’-]{2,}";
+  const re = new RegExp(`(?:^|\\s)((?:${W})(?:\\s+(?:(?:von|van|de|del|der|la|las|los|y|da|di|du|le)\\s+)*(?:${W})){1,3})(?=\\s|$)`, 'g');
+  const res = [];
+  for (const m of text.replace(/^(dr|prof|mr|mrs|ms|sr|sra|d|dña|herr|frau)\.?\s+/i, '').matchAll(re)) res.push(m[1]);
+  return res;
+}
+
+export function contactFromCard(lines, companies = []) {
+  const L = lines.map(l => ({ text: ocrClean(l.text), h: l.bbox ? l.bbox.y1 - l.bbox.y0 : 0, conf: l.conf || 0 }))
+    .filter(l => l.text.length > 1);
+  const maxH = Math.max(1, ...L.map(l => l.h));
+  const full = L.map(l => l.text).join('\n');
+
+  const website = findWebsite(L);
+  const webDomain = website.replace(/^www\./, '');
+  const email = findEmail(L, webDomain);
+  const phone = findPhones(L);
+  const domCore = letters(((email.split('@')[1] || webDomain).split('.')[0]) || '');
+  const generic = /^(gmail|hotmail|outlook|yahoo|gmx|web|icloud|live|tonline|msn|aol|protonmail)$/.test(domCore);
+
+  // company: fair list first, then the line that spells the domain, then a line with a company suffix
   const comp = matchCompany(full, companies);
   let companyName = comp ? comp.name : '';
-  const compLine = L.find(l => COMPANY_SUFFIX.test(l.text) && !EMAIL_RE.test(l.text) && !URL_RE.test(l.text));
-  if (!companyName && compLine) companyName = compLine.text;
-  if (!companyName && email) companyName = companyFromDomain(email);
+  let compText = '';
+  if (!generic) for (const l of L) { const s = domainSpan(l.text, domCore); if (s) { compText = s; break; } }
+  const compLine = L.find(l => (COMPANY_SUFFIX.test(l.text) || CARD_COMPANY_WORDS.test(l.text)) && !EMAIL_RE.test(l.text) && !/www\.|@|\d{4,}/i.test(l.text));
+  if (!companyName) companyName = compText || (compLine ? compLine.text : '') || (email && !generic ? companyFromDomain(email) : '');
 
-  const roleLine = L.find(l => ROLE_WORDS.some(w => new RegExp(`\\b${w}\\b`, 'i').test(l.text)) && !EMAIL_RE.test(l.text) && !PHONE_RE.test(l.text) && l !== compLine);
+  const isRole = t => ROLE_WORDS.some(w => new RegExp(`\\b${w}\\b`, 'i').test(t));
+  const roleLine = L.find(l => isRole(l.text) && !/@|www\./i.test(l.text) && !PHONE_RE.test(l.text) && l !== compLine);
 
-  const isNameLike = l => {
-    const w = l.text.split(' ');
-    return w.length >= 2 && w.length <= 4 && !/\d/.test(l.text) && !EMAIL_RE.test(l.text) && !NAME_STOP.test(l.text)
-      && !COMPANY_SUFFIX.test(l.text) && l !== roleLine && w.every(x => /^[A-ZÀ-Ý][\wÀ-ÿäöüß'.-]*$/.test(x) || /^(von|van|de|del|der|la)$/i.test(x));
-  };
-  let nameLine = L.filter(isNameLike).sort((a, b) => b.h - a.h)[0];
-  // the email local part often confirms the name
-  if (!nameLine && email) {
-    const lp = email.split('@')[0].split(/[._-]/);
-    if (lp.length >= 2) nameLine = { text: lp.map(capName).join(' ') };
+  // name: score every name-shaped run
+  const local = fold(email.split('@')[0] || '').split(/[._-]+/).filter(x => x.length > 1);
+  const compKey = letters(companyName);
+  let best = null;
+  for (const l of L) {
+    if (/@|www\.|https?:/i.test(l.text) || NAME_STOP.test(l.text) || COMPANY_SUFFIX.test(l.text)) continue;
+    for (const run of nameRuns(l.text)) {
+      const key = letters(run);
+      if (!key || (compKey && (compKey.includes(key) || key.includes(compKey))) || (compText && letters(compText) === key)) continue;
+      if (isRole(run) || CARD_COMPANY_WORDS.test(run)) continue;
+      const toks = run.split(/\s+/).map(fold);
+      let score = (l.h / maxH) * 3 + (l.conf / 100);
+      const hits = local.filter(p => toks.some(t => t === p || (p.length >= 3 && (t.startsWith(p) || p.startsWith(t))))).length;
+      score += hits * 4;
+      if (local.length === 1 && local[0].length >= 4 && toks.some(t => local[0].includes(t) && t.length >= 3)) score += 3;
+      if (run === run.toUpperCase() && !hits) score -= 1;
+      if (!best || score > best.score) best = { run, score };
+    }
   }
-  const nameParts = nameLine ? nameLine.text.split(' ') : [];
+  let nameText = best ? best.run : '';
+  if (!nameText && local.length >= 2) nameText = local.map(capName).join(' ');
+  if (nameText === nameText.toUpperCase()) nameText = capName(nameText);
+  const np = nameText.split(/\s+/).filter(Boolean);
+  // particles stay with the surname: "Anna von Berg" -> Anna / von Berg
   return {
-    firstName: nameParts[0] || '', lastName: nameParts.slice(1).join(' '),
-    role: roleLine ? roleLine.text : '', companyName, companyId: comp ? comp.id : '',
+    firstName: np[0] || '', lastName: np.slice(1).join(' '),
+    role: roleLine ? roleLine.text.replace(LABEL_RE, '') : '', companyName, companyId: comp ? comp.id : '',
     email, phone, website
   };
 }
