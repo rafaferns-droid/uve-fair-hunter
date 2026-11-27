@@ -83,7 +83,8 @@ function render() {
 
 /* ---------------- route ---------------- */
 const boothNum = c => { const m = String(c.booth || '').match(/(\d+)(?!.*\d)/); return m ? +m[1] : null; };
-const aisleOf = c => { const n = boothNum(c); return n == null ? '' : `${c.hall} · ${Math.floor(n / 100) * 100}-${Math.floor(n / 100) * 100 + 99}`; };
+// optional c.aisle (e.g. Sirha "4E48" -> aisle "E"); otherwise aisles are stand hundreds (INTERNORGA)
+const aisleOf = c => { if (c.aisle) return `${c.hall} · ${c.aisle}`; const n = boothNum(c); return n == null ? '' : `${c.hall} · ${Math.floor(n / 100) * 100}-${Math.floor(n / 100) * 100 + 99}`; };
 function dayStops() {
   let list = companies().filter(c => c.day === S.day);
   if (S.onlyA) list = list.filter(c => c.priority === 'A');
@@ -91,6 +92,14 @@ function dayStops() {
   if (list.every(c => boothNum(c) != null)) {
     // stand numbers follow the aisles: walk hall by hall, aisle by aisle, alternating direction
     const halls = [...new Set(list.map(c => c.hall))];
+    if (list.every(c => c.aisle)) {
+      const ais = [...new Set(list.map(c => c.aisle))].sort();
+      return [...list].sort((a, b) => {
+        if (a.hall !== b.hall) return halls.indexOf(a.hall) - halls.indexOf(b.hall);
+        if (a.aisle !== b.aisle) return ais.indexOf(a.aisle) - ais.indexOf(b.aisle);
+        return ais.indexOf(a.aisle) % 2 ? boothNum(b) - boothNum(a) : boothNum(a) - boothNum(b);
+      });
+    }
     return [...list].sort((a, b) => {
       if (a.hall !== b.hall) return halls.indexOf(a.hall) - halls.indexOf(b.hall);
       const ra = Math.floor(boothNum(a) / 100), rb = Math.floor(boothNum(b) / 100);
