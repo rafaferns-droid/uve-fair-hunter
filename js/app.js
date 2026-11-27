@@ -37,16 +37,33 @@ const now = () => new Date().toISOString();
 function toast(msg) { const t = document.createElement('div'); t.className = 'toast'; t.setAttribute('role', 'status'); t.textContent = msg; $('#app').appendChild(t); setTimeout(() => t.remove(), 2600); }
 
 /* ---------------- data ---------------- */
-async function loadBundledFairs() {
+// Bundled fairs can come encrypted (public version): AES-GCM with a key derived from the team passphrase
+// (PBKDF2-SHA256, see tools/encrypt_fairs.mjs). The passphrase is asked once and kept only on this phone.
+const b64bytes = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+async function decryptFair(enc, pass) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: b64bytes(enc.salt), iterations: enc.iter }, base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64bytes(enc.iv) }, key, b64bytes(enc.ct));
+  return JSON.parse(new TextDecoder().decode(pt));
+}
+async function loadBundledFairs(passTry) {
+  S.locked = [];
   try {
     const idx = await (await fetch('data/fairs/index.json')).json();
+    const pass = (passTry || '').trim() || await db.getMeta('teamKey', '');
+    let ok = 0, wrong = false;
     for (const f of idx) {
       const cur = await db.get('fairs', f.id);
       if (cur && (cur.version || 1) >= (f.version || 1)) continue;
-      const fair = await (await fetch('data/fairs/' + f.file)).json();
-      await db.put('fairs', fair);
+      const data = await (await fetch('data/fairs/' + f.file)).json();
+      if (data.ct) {
+        if (!pass) { S.locked.push(f); continue; }
+        try { await db.put('fairs', await decryptFair(data, pass)); ok++; } catch (e) { wrong = true; S.locked.push(f); }
+      } else await db.put('fairs', data);
     }
-  } catch (e) { console.warn('bundled fairs', e); }
+    if (passTry && ok) await db.setMeta('teamKey', pass);
+    return { ok, wrong };
+  } catch (e) { console.warn('bundled fairs', e); return { ok: 0, wrong: false, error: true }; }
 }
 async function loadFair(id) {
   S.fair = await db.get('fairs', id);
@@ -77,7 +94,7 @@ addEventListener('online', setNet); addEventListener('offline', setNet);
 
 function render() {
   shell();
-  if (!S.fair) { view.innerHTML = `<div class="empty">No hay ninguna feria cargada. Ve a <b>Feria</b> e importa el fichero de la feria.</div>`; if (S.tab === 'fair') vFair(); return; }
+  if (!S.fair) { view.innerHTML = `<div class="empty">No hay ninguna feria cargada. Ve a <b>Feria</b> y ${(S.locked || []).length ? 'escribe la clave del equipo' : 'importa el fichero de la feria'}.</div>`; if (S.tab === 'fair') vFair(); return; }
   ({ route: vRoute, contacts: vContacts, visits: vVisits, fair: vFair })[S.tab]();
 }
 
@@ -477,6 +494,9 @@ async function vFair() {
   <div class="stat"><div class="card"><span class="eyebrow">Empresas objetivo</span><b>${f.companies.length}</b></div><div class="card"><span class="eyebrow">Visitadas</span><b>${f.companies.filter(c => isVisited(c.id)).length}</b></div><div class="card"><span class="eyebrow">Contactos</span><b>${S.contacts.length}</b></div><div class="card"><span class="eyebrow">Con reunión</span><b>${S.visits.filter(v => v.result === 'Reunión').length}</b></div></div>
   <div class="card stack" style="gap:8px"><h2>Pasar a HubSpot</h2><p class="muted" style="margin:0;font-size:13px">Descarga los contactos en el formato de importación de HubSpot y el registro de visitas. Al importar, revisa duplicados.</p>
   <button type="button" class="btn primary block" id="xC">Contactos para HubSpot (.csv)</button><button type="button" class="btn ghost block" id="xV">Visitas (.csv)</button><button type="button" class="btn ghost block" id="xB">Copia completa (.json)</button></div>` : ''}
+  ${(S.locked || []).length ? `<div class="card stack" style="gap:8px"><h2>Ferias del equipo</h2><p class="muted" style="margin:0;font-size:13px">UVE tiene preparadas: <b>${S.locked.map(x => h(x.name)).join(', ')}</b>. Escribe la clave del equipo para cargarlas en este móvil. Solo se pide una vez.</p>
+  <div class="field"><label for="tk">Clave del equipo</label><input id="tk" type="password" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+  <button type="button" class="btn primary block" id="tkB">Cargar ferias</button></div>` : ''}
   <div class="card stack" style="gap:8px"><h2>Cargar otra feria</h2><p class="muted" style="margin:0;font-size:13px">GTM Ops prepara el fichero de cada feria (expositores segmentados, stands, plano y contactos). Impórtalo aquí antes de viajar: después funciona sin conexión.</p>
   <label class="btn ghost block" for="imp" style="position:relative">Importar feria (.json)<input id="imp" type="file" accept=".json,application/json" style="position:absolute;inset:0;opacity:0"></label></div>
   <div class="card stack" style="gap:6px"><h2>Este móvil</h2>
@@ -489,6 +509,17 @@ async function vFair() {
     $('#xV').onclick = () => download(`${slug}_visitas_${day}.csv`, visitsCsv(f, f.companies, S.visits, S.contacts));
     $('#xB').onclick = () => download(`${slug}_copia_${day}.json`, JSON.stringify({ fair: f, contacts: S.contacts, visits: S.visits, visited: [...S.manualVisited], exportedAt: now() }, null, 1), 'application/json');
   }
+  if ($('#tkB')) $('#tkB').onclick = async () => {
+    const b = $('#tkB'), v = $('#tk').value;
+    if (!v.trim()) return toast('Escribe la clave del equipo');
+    b.disabled = true; b.textContent = 'Cargando…';
+    const r = await loadBundledFairs(v);
+    if (r.ok) {
+      S.fairs = await db.all('fairs');
+      if (!S.fair) await loadFair(S.fairs[0].id);
+      S.tab = 'route'; render(); toast(r.ok === 1 ? '1 feria cargada' : `${r.ok} ferias cargadas`);
+    } else { b.disabled = false; b.textContent = 'Cargar ferias'; toast(r.error ? 'No se pudo leer: ábrela una vez con cobertura' : 'Clave incorrecta'); }
+  };
   $('#imp').onchange = async e => {
     const file = e.target.files[0]; if (!file) return;
     try {
@@ -513,6 +544,7 @@ async function boot() {
   const active = await db.getMeta('activeFair', S.fairs[0] && S.fairs[0].id);
   if (active && S.fairs.some(f => f.id === active)) await loadFair(active);
   else if (S.fairs[0]) await loadFair(S.fairs[0].id);
+  if (!S.fair && (S.locked || []).length) S.tab = 'fair';
   render();
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(e => console.warn('sw', e));
 }
